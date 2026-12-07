@@ -27,10 +27,14 @@ from textual.css.query import NoMatches
 from textual.widgets import DataTable, Footer, Header, Input, Static
 from textual.worker import NoActiveWorker, Worker, WorkerState, get_current_worker
 
+from .. import aiclean as aiclean_mod
+from .. import airun as airun_mod
 from .. import authors as authors_mod
 from .. import disposition as disposition_mod
 from .. import library as library_mod
 from .. import tags as tags_mod
+from ..aiclient import AiError
+from ..aistore import AiStore
 from ..config import Config
 from ..disposition import Disposition
 from ..errors import ForgeError
@@ -39,6 +43,13 @@ from ..scan import Book, scan
 from ..shelve import clean_author, is_role_credit
 from ..sorting import DEFAULT_ORDER, order_by_name, sort_books
 from .markup import literal as escape
+from .ai_screens import (
+    AiProgressScreen,
+    AiReviewScreen,
+    ReviewItem,
+    SettingsScreen,
+    SettingsSnapshot,
+)
 from .screens import (
     AudibleScreen,
     CompareScreen,
@@ -292,6 +303,13 @@ class TriageApp(App[int]):
         Binding("f", "cycle_filter", "filter"),
         Binding("s", "sort", "sort"),
         Binding("r", "rescan", "rescan"),
+        # `c` and `C` were both free; every other letter the AI feature wanted
+        # was not, and inventing a chord for the common case would have made
+        # the one key people press most the awkward one.
+        Binding("c", "ai_clean", "ai clean (C=all)"),
+        Binding("C", "ai_clean_marked", "ai clean marked", show=False),
+        Binding("R", "ai_review", "ai review"),
+        Binding("comma", "settings", "settings"),
         Binding("d", "check_duplicate", "dup check (D=all)"),
         Binding("D", "check_all_duplicates", "dup check all", show=False),
         # Was `d` until the duplicate check took that key.  Clearing is also
@@ -331,6 +349,13 @@ class TriageApp(App[int]):
         #: The thread the interface runs on; worker threads must hand their
         #: activity updates back to it rather than touching widgets directly.
         self._ui_thread: int | None = None
+        #: Set while a cleaning queue is running, so cancelling it is a flag
+        #: the worker reads between books rather than a thread being killed
+        #: part-way through a request.
+        self._ai_cancel: threading.Event | None = None
+        #: The progress screen of a running queue, so the worker can repaint it
+        #: without looking it up by type on a stack that may have moved.
+        self._ai_progress: AiProgressScreen | None = None
         #: Set once the user has asked to quit and something was still running.
         self._quitting = False
         self._quit_timer: Any = None
@@ -539,6 +564,12 @@ class TriageApp(App[int]):
         message = f"{len(books)} book(s)"
         if errors:
             message += f" · [yellow]{len(errors)} scan error(s)[/yellow]"
+        # Appended here rather than set from on_mount: the scan finishes after
+        # mount and its own status line would overwrite the note, which is how
+        # a queue of pending reviews came to be announced to nobody.
+        note = self._pending_note()
+        if note:
+            message += f" · {note}"
         self._status(message)
         self._snapshot(books)
 
@@ -1330,27 +1361,32 @@ class TriageApp(App[int]):
         tracks, which is the opposite of what a track edit asked for.
         """
 
-        targets = book.files if book.is_folder else book.files[:1]
-        per_file = updates
-        if only is not None:
-            targets = [only]
-        elif book.is_folder:
-            # Title, track and disc belong to a track; everything else is a
-            # property of the book and applies to all of them.
-            per_file = {
-                key: value
-                for key, value in updates.items()
-                if key in tags_mod.BOOK_LEVEL_FIELDS
-            }
-            if not per_file:
-                targets = book.files[:1]
-                per_file = updates
+        # Checked here as well as in the editor, because this is the one
+        # function every interactive tag write goes through: an accepted
+        # Audible match can carry an empty author just as an edit can, and a
+        # book with no author has no shelf in the library.
+        problems = tags_mod.required_field_problems(updates)
+        if problems:
+            self.app.call_from_thread(
+                self._status,
+                f"[red]{escape(book.display_name)}: "
+                + escape("; ".join(sorted(problems.values())))
+                + "[/red]",
+            )
+            return
+
+        # The same rule the AI review screen's writes go through, in one
+        # place: a folder book spreads its book-level fields over every track,
+        # a track edit goes to the one track it named.
+        writes = tags_mod.plan_writes(
+            book.files, is_folder=book.is_folder, updates=updates, only=only
+        )
 
         written = 0
         group_id: int | None = None
         try:
             with self.activity("Writing tags"), History(self.config.db_path) as store:
-                for path in targets:
+                for path, per_file in writes:
                     current = tags_mod.read_metadata(path)
                     changes = tags_mod.diff_metadata(current, per_file)
                     if not changes:
@@ -1446,12 +1482,492 @@ class TriageApp(App[int]):
                 self._refresh_detail()
                 return
 
+    # ------------------------------------------------------------------ AI #
+
+    def _ai_store(self) -> AiStore:
+        """The AI database, opened for one operation.
+
+        Opened and closed around each use, like the change log: a connection
+        held for the session would be shared between the interface thread and
+        three worker groups, and sqlite3 connections are not that.
+        """
+
+        return AiStore(self.config.ai_db_path)
+
+    @staticmethod
+    def _prompt_labels(store: AiStore, evaluations: Sequence[Any]) -> dict[int, str]:
+        """``{evaluation id: prompt label}``, for the review screen's header.
+
+        Looked up rather than carried on the evaluation: the label is derived
+        from the revision row, which is immutable, so an old evaluation keeps
+        saying "r2" after the active prompt has moved on to r7.
+        """
+
+        labels: dict[int, str] = {}
+        for evaluation in evaluations:
+            revision = store.prompt(evaluation.prompt_revision_id)
+            labels[evaluation.id] = (
+                revision.label() if revision is not None else str(evaluation.prompt_revision_id)
+            )
+        return labels
+
+    def ai_stored_key(self) -> str | None:
+        """The stored API key, for the settings screen's model fetch.
+
+        Called from the settings screen rather than passed into it, so that the
+        key is read at the moment it is needed and is never held on a widget.
+        """
+
+        return airun_mod.api_key_for(self.config)
+
+    def _pending_note(self) -> str:
+        """The "proposals are waiting" line, or empty when none are.
+
+        A pending review that nobody is told about is one nobody comes back
+        to, and being able to walk away mid-queue is the point of persisting
+        them at all.
+        """
+
+        try:
+            with self._ai_store() as store:
+                books, fields = store.pending_count()
+        except Exception:
+            LOGGER.debug("could not count pending AI proposals", exc_info=True)
+            return ""
+        if not fields:
+            return ""
+        return (
+            f"[yellow]{fields} AI proposal(s) on {books} book(s) are waiting to be "
+            f"reviewed - press R[/yellow]"
+        )
+
+    def _report_pending_reviews(self) -> None:
+        note = self._pending_note()
+        if note:
+            self._status(note)
+
+    # ---------------------------------------------------------- settings #
+
+    def action_settings(self) -> None:
+        self._open_settings()
+
+    # On a worker, not the interface thread: reading whether a key is stored,
+    # and saying where one would go, both go through the credential store, and
+    # with a working desktop keyring behind it that is a round trip to a daemon
+    # that may be asleep.  On the interface thread it would freeze the app.
+    @work(thread=True, group="ai-settings", exit_on_error=False)
+    def _open_settings(self) -> None:
+        try:
+            with self.activity("Reading settings"), self._ai_store() as store:
+                config = store.config()
+                prompt = store.active_prompt(
+                    aiclean_mod.PROMPT_PURPOSE, aiclean_mod.DEFAULT_PROMPT
+                )
+            credentials = airun_mod.credential_store(self.config)
+            snapshot = SettingsSnapshot(
+                enabled=config.enabled,
+                base_url=config.base_url,
+                model=config.model,
+                models=(config.model,) if config.model else (),
+                has_key=bool(config.credential_ref) and credentials.has(config.credential_ref),
+                key_location=credentials.describe(),
+                prompt_text=prompt.text,
+                prompt_label=prompt.label(),
+            )
+        except Exception as exc:
+            LOGGER.exception("could not open the settings screen")
+            self.app.call_from_thread(
+                self._status, f"[red]could not read the settings: {escape(str(exc))}[/red]"
+            )
+            return
+
+        self.app.call_from_thread(self._show_settings, snapshot)
+
+    def _show_settings(self, snapshot: SettingsSnapshot) -> None:
+        def saved(result: SettingsSnapshot | None) -> None:
+            if result is None:
+                self._status("settings unchanged")
+                return
+            self._save_settings(result)
+
+        self.push_screen(SettingsScreen(snapshot), saved)
+
+    @work(thread=True, group="ai-settings-save", exit_on_error=False)
+    def _save_settings(self, snapshot: SettingsSnapshot) -> None:
+        """Persist the settings, including the credential.
+
+        On a worker because the credential store may be a desktop daemon that
+        takes a moment, and because the prompt revision write is a database
+        transaction.  Nothing here touches an audio file.
+        """
+
+        from ..aistore import CREDENTIAL_REF
+
+        messages: list[str] = []
+        try:
+            with self.activity("Saving settings"), self._ai_store() as store:
+                credentials = airun_mod.credential_store(self.config)
+                reference: str | None = None
+                clear = False
+
+                if snapshot.remove_key:
+                    credentials.delete(CREDENTIAL_REF)
+                    clear = True
+                    messages.append("stored API key removed")
+                elif snapshot.new_key:
+                    credentials.set(CREDENTIAL_REF, snapshot.new_key)
+                    reference = CREDENTIAL_REF
+                    messages.append(f"API key stored in {credentials.backend}")
+
+                _revision, created = store.save_prompt(
+                    aiclean_mod.PROMPT_PURPOSE,
+                    snapshot.prompt_text,
+                    aiclean_mod.DEFAULT_PROMPT,
+                )
+                if created:
+                    messages.append(f"prompt revision {_revision.revision} recorded")
+
+                store.save_config(
+                    enabled=snapshot.enabled,
+                    base_url=snapshot.base_url,
+                    model=snapshot.model,
+                    credential_ref=reference,
+                    clear_credential_ref=clear,
+                )
+        except Exception as exc:
+            LOGGER.exception("could not save the AI settings")
+            self.app.call_from_thread(
+                self._status, f"[red]could not save the settings: {escape(str(exc))}[/red]"
+            )
+            return
+
+        state = "enabled" if snapshot.enabled else "disabled"
+        summary = f"settings saved — AI {state}"
+        if messages:
+            summary += " · " + " · ".join(escape(m) for m in messages)
+        self.app.call_from_thread(self._status, summary)
+
+    # ---------------------------------------------------------- cleaning #
+
+    def action_ai_clean(self) -> None:
+        book = self.selected
+        if book is None:
+            self._status("[yellow]no book selected[/yellow]")
+            return
+        self._start_cleaning([book])
+
+    def action_ai_clean_marked(self) -> None:
+        books = self.marked_books()
+        if not books:
+            self._status(
+                "[yellow]nothing marked - press m to mark books, or c to clean "
+                "the one under the cursor[/yellow]"
+            )
+            return
+        self._start_cleaning(books)
+
+    def _start_cleaning(self, books: list[Book]) -> None:
+        if self._ai_cancel is not None:
+            # One request at a time, by design: a local inference server
+            # serialises them anyway, and two queues writing proposals for the
+            # same book would be two answers nobody asked for.
+            self._status("[yellow]a cleaning run is already going[/yellow]")
+            return
+
+        unreadable = [b for b in books if b.metadata is None]
+        if len(unreadable) == len(books):
+            self._status(
+                "[yellow]tags could not be read, so there is nothing to clean[/yellow]"
+            )
+            return
+
+        self._ai_cancel = threading.Event()
+        progress = AiProgressScreen(len(books))
+        self._ai_progress = progress
+
+        def cancelled(asked: bool | None) -> None:
+            # The screen dismisses itself when cancel is pressed; the worker
+            # keeps going until it reaches the next book, so that the request
+            # in flight is not abandoned half-written.
+            self._ai_progress = None
+            if asked and self._ai_cancel is not None:
+                self._ai_cancel.set()
+                self._status("[yellow]cancelling the cleaning run…[/yellow]")
+
+        self.push_screen(progress, cancelled)
+        self._run_cleaning(books)
+
+    @work(thread=True, group="ai-clean", exit_on_error=False)
+    def _run_cleaning(self, books: list[Book]) -> None:
+        """Process the queue in a thread, one book per request.
+
+        Everything here is network and database work; no audio file is touched,
+        which is why this group is not one of :attr:`WRITE_GROUPS`.
+        """
+
+        cancel = self._ai_cancel
+
+        def report(progress: Any) -> None:
+            self.app.call_from_thread(self._cleaning_progress, progress)
+
+        try:
+            with self.activity("Cleaning metadata"), self._ai_store() as store:
+                context = airun_mod.context_for(
+                    store, airun_mod.credential_store(self.config)
+                )
+                with context.client() as client:
+                    result = airun_mod.clean_books(
+                        books,
+                        store=store,
+                        context=context,
+                        client=client,
+                        cancel=cancel,
+                        on_progress=report,
+                    )
+                evaluations = [
+                    item
+                    for item in (store.evaluation(eid) for eid in result.evaluation_ids)
+                    if item is not None and item.open_proposals
+                ]
+                labels = self._prompt_labels(store, evaluations)
+        except AiError as exc:
+            self.app.call_from_thread(self._cleaning_failed, str(exc))
+            return
+        except Exception as exc:
+            LOGGER.exception("the cleaning run failed")
+            self.app.call_from_thread(self._cleaning_failed, str(exc))
+            return
+
+        self.app.call_from_thread(
+            self._cleaning_finished, result, evaluations, labels
+        )
+
+    def _cleaning_progress(self, progress: Any) -> None:
+        if self._ai_progress is not None:
+            self._ai_progress.update_progress(progress)
+
+    def _close_progress(self) -> None:
+        screen = self._ai_progress
+        self._ai_progress = None
+        self._ai_cancel = None
+        if screen is None:
+            return
+        try:
+            if screen.is_running:
+                screen.dismiss(False)
+        except Exception:
+            LOGGER.debug("the progress screen had already gone", exc_info=True)
+
+    def _cleaning_failed(self, message: str) -> None:
+        self._close_progress()
+        self._status(f"[red]AI cleaning: {escape(message)}[/red]")
+
+    def _cleaning_finished(
+        self, result: Any, evaluations: list[Any], labels: dict[int, str]
+    ) -> None:
+        self._close_progress()
+        progress = result.progress
+        summary = progress.summary()
+        if progress.stopped_because:
+            summary += f" · [red]{escape(progress.stopped_because)}[/red]"
+        self._status(summary)
+
+        if not evaluations:
+            if progress.succeeded and not progress.proposed:
+                self._status(f"{summary} — nothing to change")
+            return
+        self._open_review(evaluations, labels)
+
+    # ------------------------------------------------------------ review #
+
+    def action_ai_review(self) -> None:
+        try:
+            with self._ai_store() as store:
+                evaluations = store.pending()
+                labels = self._prompt_labels(store, evaluations)
+        except Exception as exc:
+            LOGGER.exception("could not read the pending AI proposals")
+            self._status(f"[red]could not read the pending proposals: {escape(str(exc))}[/red]")
+            return
+
+        if not evaluations:
+            self._status("no AI proposals are waiting to be reviewed")
+            return
+        self._open_review(evaluations, labels)
+
+    def _open_review(self, evaluations: Sequence[Any], labels: dict[int, str]) -> None:
+        """Open the review screen over the books these evaluations belong to."""
+
+        by_key = {book.key: book for book in self.books}
+        items: list[ReviewItem] = []
+        for evaluation in evaluations:
+            book = by_key.get(evaluation.book_key)
+            unavailable = None
+            if book is None:
+                # Kept in the queue and shown, not quietly dropped: the book
+                # has most likely been converted and shelved since, and the
+                # user should decide what that means rather than finding the
+                # proposals gone.
+                unavailable = (
+                    "this book is no longer in the directory being triaged, so "
+                    "nothing can be written to it"
+                )
+            items.append(
+                ReviewItem(
+                    evaluation=evaluation,
+                    prompt_label=labels.get(evaluation.id, ""),
+                    book=book,
+                    unavailable=unavailable,
+                )
+            )
+
+        def finished(_result: Any) -> None:
+            self.refresh_table()
+            self._report_pending_reviews()
+
+        self.push_screen(AiReviewScreen(items), finished)
+
+    def ai_commit(
+        self,
+        item: ReviewItem,
+        proposals: list[Any],
+        values: dict[int, str | None],
+        on_done: Any,
+    ) -> None:
+        """Write accepted proposals for one book.  Called by the review screen."""
+
+        self._commit_proposals(item, proposals, values, on_done)
+
+    @work(thread=True, group="ai-commit", exit_on_error=False)
+    def _commit_proposals(
+        self,
+        item: ReviewItem,
+        proposals: list[Any],
+        values: dict[int, str | None],
+        on_done: Any,
+    ) -> None:
+        outcome = None
+        evaluation = None
+        try:
+            with self.activity("Writing accepted proposals"), self._ai_store() as store:
+                outcome = airun_mod.apply_proposals(
+                    proposals,
+                    book=item.book,
+                    store=store,
+                    history_path=self.config.db_path,
+                    values=values,
+                )
+                evaluation = store.evaluation(item.evaluation.id)
+        except Exception as exc:
+            LOGGER.exception("could not commit AI proposals for %s", item.name)
+            outcome = airun_mod.ApplyOutcome(failed=str(exc))
+
+        self._refresh_book(item.book)
+        self.app.call_from_thread(self._commit_finished, item, outcome, evaluation, on_done)
+
+    def _commit_finished(
+        self, item: ReviewItem, outcome: Any, evaluation: Any, on_done: Any
+    ) -> None:
+        self.refresh_table()
+        if outcome is not None:
+            self._status(escape(outcome.summary(item.name)))
+        try:
+            on_done(outcome, evaluation)
+        except Exception:
+            LOGGER.debug("the review screen went away before the write finished", exc_info=True)
+
+    def ai_commit_all(self, items: Sequence[ReviewItem], on_done: Any) -> None:
+        """The bulk acceptance.  Same path, book by book, with no prompts."""
+
+        self._commit_all(list(items), on_done)
+
+    @work(thread=True, group="ai-bulk", exit_on_error=False)
+    def _commit_all(self, items: list[ReviewItem], on_done: Any) -> None:
+        applied = 0
+        refused: list[str] = []
+        failures = 0
+        refreshed: list[ReviewItem] = []
+
+        try:
+            with self.activity("Accepting every remaining proposal"), self._ai_store() as store:
+                for item in items:
+                    if item.book is None or item.unavailable:
+                        refused.append(f"{item.name}: {item.unavailable or 'book not found'}")
+                        refreshed.append(item)
+                        continue
+                    outcome = airun_mod.apply_proposals(
+                        item.open_proposals,
+                        book=item.book,
+                        store=store,
+                        history_path=self.config.db_path,
+                    )
+                    applied += len(outcome.applied)
+                    if outcome.failed:
+                        failures += 1
+                        refused.append(f"{item.name}: {outcome.failed}")
+                    for name, reason in outcome.refused:
+                        refused.append(f"{item.name}: {name} - {reason}")
+                    self._refresh_book(item.book)
+                    item.evaluation = store.evaluation(item.evaluation.id) or item.evaluation
+                    refreshed.append(item)
+        except Exception as exc:
+            LOGGER.exception("the bulk acceptance failed")
+            refused.append(str(exc))
+            refreshed = items
+
+        parts = [f"wrote {applied} field(s)"]
+        if refused:
+            parts.append(f"{len(refused)} could not be applied: {refused[0]}")
+        report = " · ".join(escape(part) for part in parts)
+        self.app.call_from_thread(self._bulk_finished, refreshed, report, on_done)
+
+    def _bulk_finished(self, items: list[ReviewItem], report: str, on_done: Any) -> None:
+        self.refresh_table()
+        self._status(report)
+        try:
+            on_done(report, items)
+        except Exception:
+            LOGGER.debug("the review screen went away before the bulk write finished", exc_info=True)
+
+    def ai_reject(self, item: ReviewItem, proposals: list[Any], on_done: Any) -> None:
+        """Mark proposals rejected.  A database write only, so no worker.
+
+        Rejections are kept: what the model got wrong is the most useful thing
+        in that table the next time the prompt is edited.
+        """
+
+        count = 0
+        evaluation = item.evaluation
+        try:
+            with self._ai_store() as store:
+                count = airun_mod.reject(store, proposals)
+                evaluation = store.evaluation(item.evaluation.id) or evaluation
+        except Exception as exc:
+            LOGGER.exception("could not record a rejection")
+            self._status(f"[red]could not record the rejection: {escape(str(exc))}[/red]")
+        try:
+            on_done(count, evaluation)
+        except Exception:
+            LOGGER.debug("the review screen went away", exc_info=True)
+
+    def _refresh_book(self, book: Book | None) -> None:
+        """Re-read a book's tags after something wrote to it."""
+
+        if book is None or not book.files:
+            return
+        try:
+            book.metadata = tags_mod.read_metadata(book.files[0])
+        except Exception:
+            LOGGER.debug("could not re-read %s", book.files[0], exc_info=True)
+
     # ------------------------------------------------------------- quitting #
 
     #: Workers that touch audio files.  Exiting while one of these is running
     #: is the only way forge could leave a file half-written, so quitting waits
     #: for them by name rather than by guesswork.
-    WRITE_GROUPS = frozenset({"tag-write", "disposition", "disposition-batch"})
+    WRITE_GROUPS = frozenset(
+        {"tag-write", "disposition", "disposition-batch", "ai-commit", "ai-bulk"}
+    )
 
     def _unfinished_workers(self) -> list[Worker]:
         return [
@@ -1505,6 +2021,11 @@ class TriageApp(App[int]):
         """
 
         if not self._quitting or event.key in ("q", "ctrl+q"):
+            return
+        # Cancelling a cleaning queue is how the wait ends sooner, not new
+        # work: without this exception, pressing q during a long run left no
+        # way to stop it and the quit waited for every remaining book.
+        if self._ai_progress is not None and event.key in ("c", "escape"):
             return
         event.prevent_default()
         event.stop()

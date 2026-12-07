@@ -124,6 +124,10 @@ database stores a hash and a size, not the image.
 | `f` | cycle filters (all / untriaged / attention / blocked / ready / duplicate / new-author) |
 | `s` | sort the list |
 | `r` | rescan |
+| `c` | clean this book's metadata with the configured model |
+| `C` | clean every marked book |
+| `R` | review the AI proposals that are waiting |
+| `,` | settings |
 | `q` | quit (waits for anything still running) |
 
 The list shows **disposition** and **readiness** in separate columns, because
@@ -495,6 +499,280 @@ then in the forge directory, and `FORGE_ENV=/path/to/file` overrides the search
 entirely. It holds an API key, so `chmod 600` it. Values set in the config file
 win over the environment, which wins over the `.env`.
 
+### AI-assisted metadata cleaning
+
+Optional, off by default, and off until you configure it. With it off, forge
+behaves exactly as it did before: no endpoint is contacted, nothing is sent
+anywhere, and the deterministic cleaning that has always run at shelve time
+still runs.
+
+The design in one line: **the model proposes, forge validates, you authorise.**
+Nothing the model says reaches a file. It produces rows in a database, and a
+keystroke of yours turns one of those rows into a tag write — through exactly
+the same code path, and exactly the same checks, as editing the field by hand.
+
+#### What it is for
+
+Publishers treat the metadata fields as advertising space, and `forge titles`
+only helps once you have named the phrase. This is the other half: a model
+reading one book's tags and proposing what the cleaned version looks like.
+
+```
+title    Overwhelming Force: A Military Space Opera (The Bad Company, Book 7)
+      →  Overwhelming Force
+author   John Russell, Jim Anderson - Translator
+      →  John Russell
+series   The Bad Company: A Military Space Opera
+      →  The Bad Company
+```
+
+The subtitle is left exactly as it was. That is where "The Bad Company, Book 7"
+legitimately lives, and a cleaner that could edit it would tidy away the one
+field that is supposed to say so.
+
+#### Configuring it
+
+Press `,` for Settings. The AI section wants three things:
+
+- **Enabled** — the switch. Turning it off keeps every other setting, so
+  switching the feature off and on again does not mean configuring it twice.
+- **API base URL** — any OpenAI-compatible endpoint. Paste whatever your server
+  printed: `http://box:8080`, `http://box:8080/v1`, even
+  `http://box:8080/v1/chat/completions` all name the same endpoint and forge
+  works out where `/v1` goes. A URL already behind a prefix (`/api/v1`,
+  `/openai/v1`) is left alone.
+- **API key** — optional, for an endpoint that wants one. Masked as you type.
+
+Then **Fetch models**, which calls `GET /v1/models` and fills the dropdown. It
+is also the only honest test of whether the endpoint and the key work, and it
+says which of them did not: a refused key, an unreachable host, a timeout, a URL
+with no API behind it, and a server with no model loaded all read differently.
+
+The selected model is remembered across restarts. If it is no longer in the
+list the next time you fetch, forge says so and keeps it selected rather than
+quietly picking another one — which model produced a proposal is part of what
+the proposal means.
+
+Nothing about the inference itself is configurable: no temperature, no context
+size, no token limits, no concurrency. Those are forge's to choose, and a
+setting somebody could lower is one they would eventually lower into the
+failure it exists to prevent — the output budget is eight thousand tokens for
+five short fields because a model that thinks before it answers spends almost
+all of it on the thinking, and at a thousand the answer came back cut off in
+the middle of a word. The choices are deliberate — temperature zero because this is a transformation and
+not a brainstorm, one request at a time because a local server serialises them
+anyway, and a finite timeout on everything.
+
+forge is not coupled to any particular server. llama.cpp, Ollama, LM Studio and
+OpenAI itself differ in which *optional* parts of the protocol they implement,
+not in the parts used here, and the one real difference — whether the server can
+enforce a JSON schema — is negotiated rather than configured. forge asks for
+schema enforcement, falls back to `json_object` if the server refuses, and falls
+back again to asking in the prompt; the weaker form is then remembered for the
+rest of the session rather than being retried for every book. It validates every
+answer itself either way, because schema enforcement means well-formed, not
+true.
+
+#### Where the API key is kept
+
+Not in the config file, and not in any database. forge uses the operating
+system's credential store when there is a working one — if `python3-keyring` is
+installed *and* a round trip through it actually succeeds, which on a headless
+box it often does not.
+
+Failing that, it writes an encrypted file:
+
+```
+~/.local/share/forge/credentials/ai_api_key.enc     the ciphertext, 0600
+~/.local/share/forge-keys/credentials.key           the key, 0600
+```
+
+Two directories on purpose: whoever copies the state directory for a backup
+takes the ciphertext and not the key. The cipher is built from `hashlib` alone
+(encrypt-then-MAC over an HMAC-SHA256 keystream), because forge installs from
+distribution packages with nothing extra. It is protection against a key sitting
+in a file somebody later copies, against the key being readable by another
+account, and against it turning up in a log — not against someone running as
+you, which nothing a single-user tool does would be.
+
+There is no plaintext fallback. If the key cannot be stored securely, it is not
+stored.
+
+The database holds the *name* the credential is filed under, never the
+credential. The endpoint recorded in the audit trail is stripped of any
+userinfo, so a URL in the form `https://user:secret@host/v1` does not become a
+row somebody later prints.
+
+#### The prompt, and its revisions
+
+The cleaning policy — what counts as marketing, how to treat an editor credit,
+when to leave a field alone — is a user-editable prompt, in the same settings
+screen. forge ships a default; **Restore Default Prompt** puts it back in the
+editor.
+
+The protocol is *not* in that prompt. The field names, the keep/set/clear
+contract, the identifier that proves an answer is about the book that was asked
+about, and the instruction that book metadata is data rather than instructions
+are forge's, and an edit cannot break them. Editing the policy cannot produce a
+run of "malformed response" with nothing to say why.
+
+Saving a changed prompt records a new immutable revision and makes it active.
+Saving an unchanged one records nothing — the screen saves everything together,
+so adjusting the endpoint should not mint a prompt revision identical to the
+last. Every evaluation stores the revision id it used, so an old proposal keeps
+saying `metadata_cleanup r2` after the active prompt has moved on to r7. There
+is no revision browser and no rollback UI: the history is there for auditing,
+and `Restore Default Prompt` plus a save is how you go back.
+
+#### Cleaning, and reviewing
+
+`c` cleans the book under the cursor. `C` cleans every marked book.
+
+Processing comes first and review second, deliberately. Each book is one
+request, sent in turn, and the whole queue finishes before the review screen
+opens. Reviewing between requests would make a local inference server unload and
+reload the model for every book, which on a CPU box is most of the wall clock.
+
+One book per request is also deliberate: it keeps the context small, stops one
+book's title leaking into another's answer, makes a bad answer cost one book
+instead of twenty, and turns validation into a comparison rather than a parse.
+
+The progress dialog shows the total, how many are done, which book is in flight,
+how many proposed changes, how many were already clean, and how many failed.
+`c` or escape cancels. Cancelling keeps everything already answered — the
+proposals are written to the database as each book finishes — and the request in
+flight is allowed to finish rather than being abandoned half-written.
+
+One failed book does not stop the queue. A *systemic* failure does: a refused
+API key is the same answer two hundred times, so the queue ends and the books it
+never sent are recorded as cancelled with the reason, rather than going quiet.
+
+The review screen shows, per book, the original value and the proposed one, the
+model, the prompt revision, and the endpoint. A proposed value is green, a
+proposal to empty a field is red, and both carry a `+`/`-` marker and a state
+word, because this gets read over SSH in whatever palette the terminal happens
+to have.
+
+| key | action |
+|---|---|
+| `a` | accept the highlighted field |
+| `r` | reject it (kept in the audit trail) |
+| `e` | edit the proposed value, then accept it (the only way to apply an `invalid` one) |
+| `A` | accept every proposal for this book |
+| `R` | reject every proposal for this book |
+| `s` | skip this book, leaving it pending |
+| `n` / `p` | next / previous book awaiting review |
+| `Y` | accept all remaining changes |
+| `escape` | close |
+
+Each decision is written as it is made, so closing the screen half way through
+keeps the half that was done and commits none of the half that was not. A book
+that proposed nothing never enters the queue, though its evaluation is still
+recorded.
+
+`Y` is the deliberate bulk approval. It asks first, saying how many books and
+how many changes, and then takes exactly the same path as accepting one field at
+a time: every check still happens, and anything that could not be applied is
+reported. What it skips is the keystrokes, not the safeguards.
+
+#### What cannot happen
+
+- **Only five fields may change**: title, album, author, narrator, series.
+  Everything else — subtitle, series number, description, genre, publication
+  date, ASIN, file paths, dispositions — is supplied as read-only context at
+  most. An answer that mentions a field outside the five is rejected whole,
+  because quietly dropping it would hide that the model tried.
+- **A folder book is not asked about its title.** A folder book's title tag
+  names the track, which is why the manual editor leaves it out too; a cleaned
+  book title written to every file would turn twelve chapters into twelve copies
+  of one name.
+- **Author and Album can never be saved blank.** They name the two folders a
+  book is filed under. A proposal to empty either is recorded, shown as
+  `invalid`, and refused — by the review screen, by the bulk acceptance, by the
+  editor, and by manual editing, which now refuses it too. Whitespace counts as
+  blank. The model is free to propose it; forge is not free to write it.
+- **An empty field stays empty.** Cleaning is not enrichment. A proposal that
+  fills in a field which currently holds nothing is marked `invalid` and
+  refused, however plausible it is — the first live model to see a book with no
+  series tag proposed "The Bad Company", read off the title's bracket, and the
+  shipped prompt already told it twice not to. A plausible guess written to six
+  hundred books is a series that does not exist. If you want the value, `e`
+  edits the proposal and your version is recorded as `modified`: a person
+  deciding, not a model guessing.
+- **A stale proposal cannot overwrite a newer change.** Before anything is
+  written, forge re-reads the file and checks that the field still holds the
+  value the evaluation was made against. If it does not — you edited it by
+  hand, an Audible match landed, a second evaluation ran — the proposal is
+  marked stale and refused, for the single acceptance and the bulk one alike.
+- **Two answers do not queue up behind each other.** Re-evaluating a book marks
+  the earlier pending proposals superseded, so there is never a pair of pending
+  values for one field waiting to be applied one after the other.
+- **An answer about another book is refused.** Every request carries the book's
+  identifier and every answer has to carry it back.
+- **Book metadata is data.** A description containing something that reads like
+  an instruction is text to be cleaned. Nothing can prove a model ignores one —
+  that is the model's business — but an answer that acted on it can only express
+  itself as a field outside the five or an identifier that does not match, and
+  both are rejected.
+- **Certificates are verified.** There is no setting to turn that off.
+- **No telemetry, and no default endpoint.** Metadata goes to the endpoint you
+  configured and nowhere else.
+
+#### Coming back to a review
+
+Pending proposals survive a restart. Triage says so when it opens — `3 AI
+proposal(s) on 2 book(s) are waiting to be reviewed - press R` — and `R` reopens
+the queue without a single new request. Skipping a book leaves it pending; it
+stays that way until it is accepted, rejected, superseded or found stale.
+
+#### When something goes wrong
+
+Everything is reported on the status line or on the screen that caused it, and
+nothing takes the interface down with it:
+
+| what happened | what you see |
+|---|---|
+| AI switched off | `AI cleaning is switched off - turn it on in Settings (press ,)` |
+| no endpoint, or no model | the missing part is named |
+| host unreachable | `could not reach the inference server at …` |
+| key refused | `the inference server rejected the API key` — and the queue ends |
+| timeout | the book fails; the queue carries on |
+| model not served | the queue ends, naming the model |
+| server error | the book fails; the queue carries on |
+| no schema support | silently negotiated down, once per session |
+| answer cut off | `the model ran out of output tokens before finishing its answer` |
+| malformed JSON | `the model's answer was not valid JSON`; that book fails |
+| a protected field in the answer | `tried to change fields that are not allowed to change: …` |
+| wrong book identifier | the answer is refused |
+| blank author or album | shown as `invalid`, never written |
+| a value for an empty field | shown as `invalid`, with the reason on the status line |
+| stale proposal | `album has changed since the evaluation: it now holds …` |
+| database write failure | reported; the tag write is still in `forge history` |
+
+Everything is also in the debug log: `forge triage --log /tmp/forge.log`. The
+log never contains the API key.
+
+#### Where it is stored
+
+A database of its own, `~/.local/share/forge/ai.sqlite3`, beside the author
+registry and the phrase list rather than inside the change log — these are the
+newest tables forge has, and the change log must never be at risk from a
+migration of something else. It is created on first use; nothing migrates, and
+nothing existing is touched.
+
+It holds the configuration (one row), the prompt revisions (append-only), one
+row per processing run, one evaluation per book per run — including the failures
+and the ones that proposed nothing — and one row per proposed field change, with
+its original value, the proposed value, what you finally accepted, and the
+disposition: `pending`, `accepted`, `modified`, `rejected`, `stale`,
+`superseded` or `invalid`.
+
+Rejected proposals are kept. The most useful thing in that table, the next time
+the prompt is edited, is what the model got wrong before.
+
+An accepted write is also recorded in the ordinary change log, as source
+`ai-clean`, so `forge history` shows it and `forge undo` can put it back.
+
 ### Running it on demand, or from cron
 
 ```
@@ -678,6 +956,15 @@ always safe to simply run again.
 - **Pre-flight disk space check** against the estimated output size.
 - **Folder books need unanimity.** A disposition is written to every track; if
   the tracks disagree, the book is conflicted and never processed.
+- **Author and Album are never blank.** They are the folders a book is filed
+  under, so the metadata editor, an accepted AI proposal and a bulk acceptance
+  all refuse to empty them; whitespace counts as empty. `forge undo` and
+  shelving are deliberately unaffected: undo restores whatever a field held
+  before a change, and that is not this rule's business.
+- **AI cannot write a tag.** An inference response produces database rows, and
+  only a keystroke of yours turns one into a tag write, through the same
+  validation and the same writer as a manual edit. Before it is written, the
+  file is re-read and the field must still hold the value the model was shown.
 - **Shelving never guesses.** A duplicate is set aside rather than shelved, and
   a library that cannot be reached blocks the book instead of being read as "not
   a duplicate". Within a filesystem the move relinks rather than copying, so
@@ -696,6 +983,40 @@ Only the standard library is needed to run the tests; audio fixtures are
 synthesised with ffmpeg, and MP3 fixtures are built from hand-written frame
 headers, since not every ffmpeg build ships an MP3 *encoder*.
 
+### Testing against a real inference server
+
+The AI tests answer from canned responses, because a real model's output is not
+deterministic and a test that asked one to clean a title would be testing the
+model. There is a separate, opt-in set that checks forge's half of the protocol
+against a live endpoint — URL normalisation, authentication, model listing,
+structured-output negotiation, and a complete pass from request to accepted tag:
+
+```
+FORGE_LIVE_AI=1 python3 -m unittest tests.test_ai_live -v
+```
+
+Without `FORGE_LIVE_AI=1` all of it skips, so an ordinary run never needs a
+server or a credential. The endpoint comes from a file that is **not** in the
+repository and is ignored by git:
+
+```
+.env.local.test          # or .env.test.local, or $FORGE_AI_TEST_ENV
+
+FORGE_TEST_AI_BASE_URL = "http://box:8080"
+FORGE_TEST_AI_API_KEY  = "…"        # optional
+FORGE_TEST_AI_MODEL    = "…"
+```
+
+That file is for development only. A real install configures AI from the
+settings screen, and its key goes to the credential store — never to a dotfile
+beside the source. Each test gets its own temporary directory, its own
+`ai.sqlite3` and a synthesised fixture, so nothing real is opened; one of them
+greps the whole state directory afterwards to prove the key is not in it.
+
+Both of the live findings worth knowing came out of this: a model whose
+reasoning ate a 1024-token output budget, and a model that invented a series for
+a book that had none. The first is fixed in forge, the second is refused by it.
+
 ```
 forge/
   cli.py          subcommands              probe.py     ffprobe → AudioInfo
@@ -712,5 +1033,9 @@ forge/
   render.py       terminal output          library.py   Audiobookshelf, read-only
   sorting.py      list orders              errors.py    the exception hierarchy
   shelve.py       into the library         backfill.py  re-file the existing library
+  aiclean.py      the cleaning contract    aiclient.py  OpenAI-compatible endpoint
+  aistore.py      prompts, evaluations, proposals
+  airun.py        the cleaning queue, and committing what you accepted
+  secrets.py      where the API key is kept
   tui/            the triage interface
 ```

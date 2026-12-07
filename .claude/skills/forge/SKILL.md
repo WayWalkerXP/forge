@@ -66,6 +66,23 @@ and do not offer a faster path that weakens one unless explicitly asked.
    Fail before anything moves, never half-way through.
 10. **Folder books need unanimity.** A disposition is written to every track; if
     the tracks disagree the book is conflicted and is never processed.
+11. **Author and Album are never blank.** They name the two folders a book is
+    filed under. Every *interactive* write path checks
+    `tags.required_field_problem`: the metadata editor, `TriageApp._write_tags`,
+    and the AI acceptance. It is deliberately **not** inside
+    `tags.write_metadata` - `forge undo` restores whatever a field held before a
+    change, including nothing, and shelving writes what it was given.
+12. **Cleaning is not enrichment.** `aiclean.policy_problem` refuses a
+    proposal that fills a field which is currently empty, as well as one that
+    blanks Author or Album. The shipped prompt says both twice; the first live
+    model ignored the first one within an hour and proposed a series read off
+    the title's bracket. A rule that lives only in the prompt is a rule a model
+    can be talked out of.
+13. **AI proposes, forge validates, the user authorises.** An inference response
+    produces rows in `ai.sqlite3` and nothing else. Only a keystroke commits
+    one, and only after the file has been re-read and the field found unchanged
+    since the evaluation. AI is optional and off by default; nothing existing
+    may depend on it.
 
 ## Orientation
 
@@ -96,7 +113,12 @@ forge/
   render.py       terminal output           library.py   Audiobookshelf, read-only
   shelve.py       into the library          backfill.py  re-file the existing library
   sorting.py      list orders               errors.py    the exception hierarchy
-  tui/            the triage interface (app.py, screens.py, markup.py, + authors/titles apps)
+  aiclean.py      the AI cleaning contract  aiclient.py  OpenAI-compatible endpoint
+  aistore.py      ai.sqlite3: config, prompt revisions, evaluations, proposals
+  airun.py        the cleaning queue, and committing an accepted proposal
+  secrets.py      the API key: OS keyring, else an encrypted file
+  tui/            the triage interface (app.py, screens.py, ai_screens.py,
+                  markup.py, + authors/titles apps)
 ```
 
 Boundaries worth respecting:
@@ -114,6 +136,13 @@ Boundaries worth respecting:
   per-book failures that must not stop a run; anything deriving straight from
   `ForgeError` aborts. Choose the base class deliberately — it decides whether
   one bad book skips or the whole nightly pass dies.
+- **The AI feature cannot write a tag.** `aiclient.py` talks to the endpoint,
+  `aiclean.py` owns what may be asked and what may be believed, `aistore.py`
+  keeps rows, and `airun.py` is the only thing that turns a row into a tag
+  write - through `tags.write_metadata`, after re-reading the file to prove the
+  field still holds what the model was shown. Do not let a response reach a
+  file by any other route, and do not add a path that skips the stale check or
+  `tags.required_field_problem`.
 - **`render.py` has two renderers behind one Protocol.** `RichRenderer` for a
   terminal, `PlainRenderer` for `cron.log`. Add a method to one and you must add
   it to the other.
@@ -189,6 +218,14 @@ code, read the list below and the guard tests it refers to in
   `render._plain()` for rich. **rich does not raise on an unknown tag, it
   removes it** — `[Dramatized Adaptation]` vanishes from a table cell with no
   error at all.
+- **A `DataTable` cell is rendered with *rich* markup, not textual's.** The
+  review screen first used `[$success]…[/$success]` for a proposed value, which
+  is valid textual markup and a `MarkupError` from `rich` the moment the table
+  paints. Theme variables (`$accent`, `$text-muted`) belong in CSS; cell
+  contents use plain rich colour names, as the book list already does.
+- `Select.set_options()` emits `Select.Changed` with `Select.BLANK`, so a
+  handler that records the choice will record "nothing" during a programmatic
+  refresh. Refetching the model list forgot the configured model exactly once.
 - Give every `@work` an explicit, distinct `group=`. All of an App's workers
   share the App node, so `exclusive=True` in the default group means a rescan
   cancels an in-flight tag write.
@@ -196,8 +233,9 @@ code, read the list below and the guard tests it refers to in
 ## Running things
 
 ```bash
-python3 -m unittest discover -s tests -t .          # whole suite, ~165s, 791 tests
+python3 -m unittest discover -s tests -t .          # whole suite, ~310s, 988 tests
 python3 -m unittest tests.test_naming -q            # one module, sub-second
+python3 -m unittest tests.test_ai -q                # the AI contract, sub-second
 ```
 
 - **No virtual environment, ever.** `sudo apt install ffmpeg python3-mutagen
@@ -256,7 +294,22 @@ Commit only when asked.
 ## Do not
 
 - Do not add a dependency, a virtual environment, a `pyproject.toml`, or a
-  packaging step.
+  packaging step. `keyring` is imported lazily, probed before it is trusted,
+  and absent on this machine - treat it as a bonus, never a requirement.
+- Do not store a credential in SQLite, in the INI, or in a log. If it cannot be
+  stored securely there is no plaintext fallback; `secrets.py` raises.
+- Do not couple the AI code to one inference provider, and do not add inference
+  parameters (temperature, context size, token limits, concurrency) to the
+  settings screen. Those are forge's choices and the reasoning is in
+  `aiclient.py`.
+- Do not lower `aiclient.MAX_OUTPUT_TOKENS`. It looks absurd for five short
+  fields and 1024 was measurably too small: a thinking model's reasoning comes
+  back in `reasoning_content`, spends the whole budget, and leaves a `content`
+  that stops mid-key with `finish_reason: length`.
+- Live tests against a real endpoint live in `tests/test_ai_live.py` and need
+  `FORGE_LIVE_AI=1` plus an ignored `.env.local.test`. Never make the ordinary
+  suite depend on a server, and never put a credential in a test, a log or the
+  documentation.
 - Do not introduce a second naming convention, or compute a path outside
   `naming.py`.
 - Do not write to Audiobookshelf. `library.py` is read-only, by design.

@@ -127,6 +127,34 @@ class Config:
         return self.state_dir / "authors.sqlite3"
 
     @property
+    def ai_db_path(self) -> Path:
+        """AI configuration, prompt revisions, evaluations and proposals.
+
+        Its own file, like the author registry and the phrase list.  The AI
+        tables are the newest and least settled schema forge has, and the
+        change log is the one database that must never be at risk from a
+        migration of something else.
+        """
+
+        return self.state_dir / "ai.sqlite3"
+
+    @property
+    def secrets_dir(self) -> Path:
+        """Where an encrypted credential is written when there is no keyring."""
+
+        return self.state_dir / "credentials"
+
+    @property
+    def secret_key_path(self) -> Path:
+        """The key that decrypts the credentials in :attr:`secrets_dir`.
+
+        A different directory on purpose: whoever copies the state directory
+        for a backup takes the ciphertext with them and not the key.
+        """
+
+        return self.state_dir.parent / f"{APP_NAME}-keys" / "credentials.key"
+
+    @property
     def lock_path(self) -> Path:
         return self.state_dir / "forge.lock"
 
