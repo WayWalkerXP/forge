@@ -23,7 +23,7 @@ import re
 import shutil
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Sequence
 
 import mutagen
 from mutagen.id3 import (
@@ -879,6 +879,104 @@ def _sniff_image_mime(data: bytes) -> str:
     if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return "image/webp"
     raise TagError("cover image is not a recognised PNG, JPEG, or WebP file")
+
+
+def plan_writes(
+    files: Sequence[Path],
+    *,
+    is_folder: bool,
+    updates: dict[str, Any],
+    only: Path | None = None,
+) -> list[tuple[Path, dict[str, Any]]]:
+    """Which files an edit touches, and with what.
+
+    One rule in one place, because two callers need it and they must agree:
+    the metadata editor in triage and the committing of an accepted AI
+    proposal.
+
+    *   A single-file book is one write.
+    *   A folder book spreads the *book-level* fields across every track,
+        because that is what they are - properties of the book - while title,
+        track and disc belong to the one file they name.  A title written to
+        every file would turn twelve chapters into twelve copies of
+        "Chapter 1".
+    *   An edit with nothing book-level in it goes to the first track only,
+        which is where a folder book's book-level tags are read from.
+    *   *only* names one file and overrides all of that: a track edit asked for
+        one track, and every field it carries belongs to it.
+    """
+
+    if not files:
+        return []
+    if only is not None:
+        return [(only, dict(updates))]
+    if not is_folder:
+        return [(files[0], dict(updates))]
+
+    book_level = {
+        name: value for name, value in updates.items() if name in BOOK_LEVEL_FIELDS
+    }
+    if not book_level:
+        return [(files[0], dict(updates))]
+    return [(path, dict(book_level)) for path in files]
+
+
+# --------------------------------------------------------------------------- #
+# Required fields
+# --------------------------------------------------------------------------- #
+
+#: Fields a book must not be saved without, with their screen labels.
+#:
+#: Album because it is the book's name: ``display_title`` prefers it, the shelf
+#: and filename templates are written around ``<album>``, and a book with an
+#: empty album tag shelves into a directory named after nothing.  Author for
+#: the same reason one level up - it is the top-level folder of the library and
+#: the author Audiobookshelf creates.
+#:
+#: Checked at every point a *person* changes metadata - the editor, an accepted
+#: AI proposal, a bulk acceptance - and deliberately not inside
+#: :func:`write_metadata`.  ``forge undo`` restores whatever value a field had
+#: before a change, including none, and shelving writes the values it was
+#: given; making the low-level writer refuse them would change the behaviour of
+#: two things this rule is not about.
+REQUIRED_FIELDS: tuple[tuple[str, str], ...] = (
+    ("author", "Author"),
+    ("album", "Album"),
+)
+
+_REQUIRED_LABELS = dict(REQUIRED_FIELDS)
+
+
+def required_field_problem(field: str, value: Any) -> str | None:
+    """Why *value* cannot be saved into *field*, or ``None`` when it can.
+
+    Whitespace counts as blank: a tag containing a single space is a tag with
+    nothing in it as far as every tool that reads it is concerned, and the
+    folder it would name is worse than the one an empty tag names.
+    """
+
+    label = _REQUIRED_LABELS.get(field)
+    if label is None:
+        return None
+    if _render_value(field, value) is not None:
+        return None
+    return f"{label} must not be blank"
+
+
+def required_field_problems(updates: dict[str, Any]) -> dict[str, str]:
+    """``{field: reason}`` for the updates that would blank a required field.
+
+    Only the fields *present* in *updates* are examined.  An edit that does not
+    mention the author is not an attempt to clear it, and a book that already
+    has no album must still be editable in every other respect.
+    """
+
+    problems: dict[str, str] = {}
+    for field in updates:
+        reason = required_field_problem(field, updates[field])
+        if reason is not None:
+            problems[field] = reason
+    return problems
 
 
 def diff_metadata(current: BookMetadata, updates: dict[str, Any]) -> dict[str, tuple[Any, Any]]:

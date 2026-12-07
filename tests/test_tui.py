@@ -993,6 +993,96 @@ if __name__ == "__main__":
 
 
 @requires_textual
+@requires_ffmpeg
+@requires_textual
+class RequiredFieldsInTheEditor(TempCaseMixin, unittest.IsolatedAsyncioTestCase):
+    """The metadata editor must not be able to save a book with no name.
+
+    Author and Album are the two folders a book is filed under: the shelf
+    template is written around ``<author>`` and ``<album>``, so a book with
+    either of them empty has nowhere to go.  Blanking one by hand used to be
+    allowed - the editor read an emptied field as "clear this tag", which is
+    right for every other field and wrong for these two.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.cfg = config_mod.load(write_config(self.root))
+        self.path = self.cfg.source_dir / "book.mp3"
+        copy_mp3(self.path, seconds=1)
+        tags.write_metadata(
+            self.path, {"author": "An Author", "album": "A Book", "series": "A Series"}
+        )
+
+    def app(self):
+        from forge.tui.app import TriageApp
+
+        return TriageApp(self.cfg, self.cfg.source_dir)
+
+    async def open_editor(self, pilot):
+        await pilot.app.workers.wait_for_complete()
+        await pilot.pause()
+        await pilot.press("e")
+        await pilot.pause(0.2)
+        return pilot.app.screen
+
+    async def test_clearing_the_author_is_refused_on_the_screen(self) -> None:
+        from textual.widgets import Input, Static
+
+        async with self.app().run_test(size=(120, 40)) as pilot:
+            screen = await self.open_editor(pilot)
+            screen.query_one("#f-author", Input).value = "   "
+            screen.action_save()
+            await pilot.pause()
+
+            # Still open, with the reason on it.
+            self.assertIs(pilot.app.screen, screen)
+            self.assertIn(
+                "must not be blank", str(screen.query_one("#problem", Static).renderable)
+            )
+
+        self.assertEqual(tags.read_metadata(self.path).author, "An Author")
+
+    async def test_clearing_the_album_is_refused(self) -> None:
+        from textual.widgets import Input
+
+        async with self.app().run_test(size=(120, 40)) as pilot:
+            screen = await self.open_editor(pilot)
+            screen.query_one("#f-album", Input).value = ""
+            screen.action_save()
+            await pilot.pause()
+            self.assertIs(pilot.app.screen, screen)
+
+        self.assertEqual(tags.read_metadata(self.path).album, "A Book")
+
+    async def test_every_other_field_can_still_be_cleared(self) -> None:
+        from textual.widgets import Input
+
+        async with self.app().run_test(size=(120, 40)) as pilot:
+            screen = await self.open_editor(pilot)
+            screen.query_one("#f-series", Input).value = ""
+            screen.action_save()
+            await pilot.app.workers.wait_for_complete()
+            await pilot.pause(0.2)
+
+        after = tags.read_metadata(self.path)
+        self.assertIsNone(after.series)
+        self.assertEqual(after.author, "An Author")
+
+    async def test_the_write_path_refuses_a_blank_required_field_too(self) -> None:
+        # The editor is not the only way in: an accepted Audible match goes
+        # through the same worker, and it can carry an empty author.
+        async with self.app().run_test(size=(120, 40)) as pilot:
+            await pilot.app.workers.wait_for_complete()
+            await pilot.pause()
+            book = pilot.app.selected
+            pilot.app._write_tags(book, {"author": None}, source="test")
+            await pilot.app.workers.wait_for_complete()
+            await pilot.pause(0.2)
+
+        self.assertEqual(tags.read_metadata(self.path).author, "An Author")
+
+
 class ScreenConstruction(unittest.TestCase):
     """Every screen must be constructible.
 
@@ -1074,6 +1164,7 @@ class ScreenConstruction(unittest.TestCase):
         import inspect
 
         from textual.screen import ModalScreen
+        from forge.tui import ai_screens as ai_screens_mod
         from forge.tui import author_screens as author_screens_mod
         from forge.tui import screens as screens_mod
         from forge.tui import title_screens as title_screens_mod
@@ -1081,7 +1172,9 @@ class ScreenConstruction(unittest.TestCase):
         offenders: list[str] = []
         candidates = [
             (name, cls)
-            for module in (screens_mod, author_screens_mod, title_screens_mod)
+            for module in (
+                screens_mod, author_screens_mod, title_screens_mod, ai_screens_mod
+            )
             for name, cls in vars(module).items()
             if inspect.isclass(cls)
             and issubclass(cls, ModalScreen)

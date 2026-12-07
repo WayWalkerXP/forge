@@ -1,6 +1,12 @@
 # Secrets: Audiobookshelf URL and API key.
 .env
 
+# Secrets: the live inference endpoint, key and model used by the opt-in
+# integration tests (tests/test_ai_live.py).  Both spellings, because both get
+# typed.
+.env.local.test
+.env.test.local
+.env_local_test
 # Logs: forge.log is the app's own log, cron.log is the nightly run's.
 *.log
 

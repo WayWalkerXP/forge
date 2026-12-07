@@ -30,7 +30,12 @@ from ..audible import AudibleClient, AudibleError, AudibleMetadata, SearchResult
 from ..disposition import ASSIGNABLE, Disposition
 from ..rules import suggest_disposition
 from ..sorting import SORT_ORDERS
-from ..tags import EDITABLE_FIELDS, BookMetadata, format_genres
+from ..tags import (
+    EDITABLE_FIELDS,
+    BookMetadata,
+    format_genres,
+    required_field_problems,
+)
 from .markup import literal as escape
 
 _DISPOSITION_HELP = {
@@ -406,6 +411,7 @@ class MetadataScreen(ModalScreen[dict | None]):
     #title { text-style: bold; }
     #note { margin-bottom: 1; }
     #fields { height: 1fr; margin-top: 1; }
+    #problem { height: auto; min-height: 1; }
     .row { height: 3; }
     .fieldlabel { width: 18; padding-top: 1; color: $text-muted; }
     /* textual's Input is `width: 100%`, which beside an 18-column label
@@ -455,6 +461,7 @@ class MetadataScreen(ModalScreen[dict | None]):
                             id=f"f-{field}",
                             placeholder="—",
                         )
+            yield Static("", id="problem")
             with Horizontal(id="buttons"):
                 yield Button("Save", variant="primary", id="save")
                 yield Button("Cancel", id="cancel")
@@ -486,8 +493,24 @@ class MetadataScreen(ModalScreen[dict | None]):
             original = self._current(field)
             if raw == original:
                 continue
-            # An emptied field is an explicit instruction to clear the tag.
+            # An emptied field is an explicit instruction to clear the tag -
+            # except for the two the library is built out of.
             updates[field] = raw if raw else None
+
+        problems = required_field_problems(updates)
+        if problems:
+            # Refused on the screen rather than at the write, so the cursor is
+            # still in the field that has to be fixed.  Author and Album name
+            # the folders this book is filed under; a book with either of them
+            # empty has nowhere to go.
+            self.query_one("#problem", Static).update(
+                "[red]" + escape("; ".join(sorted(problems.values()))) + "[/red]"
+            )
+            for field in problems:
+                self.query_one(f"#f-{field}", Input).focus()
+                break
+            return
+
         self.dismiss(updates or None)
 
     def action_cancel(self) -> None:
